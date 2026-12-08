@@ -1,0 +1,24 @@
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.ap_
+*.aab
+app/release/
+keystore.properties
+*.jks
+*.keystore
+!debug.keystore
+.cxx
+captures
+output.json
+.kotlin/
+
+# —борки во всех модул€х
+**/build/

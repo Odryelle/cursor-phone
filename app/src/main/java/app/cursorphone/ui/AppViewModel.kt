@@ -1,0 +1,737 @@
+package app.cursorphone.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import app.cursorphone.AppForeground
+import app.cursorphone.data.AgentSummary
+import app.cursorphone.data.ApiException
+import app.cursorphone.data.ArtifactLink
+import app.cursorphone.data.AttachmentCodec
+import app.cursorphone.data.ChatMessage
+import app.cursorphone.data.ChatStore
+import app.cursorphone.data.CursorApiClient
+import app.cursorphone.data.MeResponse
+import app.cursorphone.data.PendingAttachment
+import app.cursorphone.data.SecureStore
+import app.cursorphone.work.AgentKeepAliveService
+import app.cursorphone.work.ReplyNotifier
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.collections.ArrayDeque
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+data class AuthUiState(
+    val hasKey: Boolean = false,
+    val checking: Boolean = false,
+    val me: MeResponse? = null,
+    val error: String? = null,
+)
+
+data class ChatsUiState(
+    val loading: Boolean = false,
+    val items: List<AgentSummary> = emptyList(),
+    val error: String? = null,
+    val busyChatIds: Set<String> = emptySet(),
+)
+
+data class ChatUiState(
+    val chatId: String? = null,
+    val title: String = "Чат",
+    val loading: Boolean = false,
+    /** Кратко: идёт отправка запроса в API (не блокирует весь чат надолго). */
+    val submitting: Boolean = false,
+    val agentBusy: Boolean = false,
+    val agentStatus: String? = null,
+    val queueSize: Int = 0,
+    val messages: List<ChatMessage> = emptyList(),
+    val error: String? = null,
+)
+
+class AppViewModel(application: Application) : AndroidViewModel(application) {
+    private val store = SecureStore(application)
+    private val chats = ChatStore(application)
+    private val api = CursorApiClient { store.getApiKey() }
+    private val appContext = application.applicationContext
+    private val replyNotifier = ReplyNotifier(application)
+
+    private val chatLocks = ConcurrentHashMap<String, Mutex>()
+    private val queues = ConcurrentHashMap<String, ArrayDeque<QueuedPrompt>>()
+    private val busyChats = ConcurrentHashMap.newKeySet<String>()
+    private val statusByChat = ConcurrentHashMap<String, String>()
+    private val knownArtifacts = ConcurrentHashMap<String, MutableSet<String>>()
+
+    private val _auth = MutableStateFlow(AuthUiState(hasKey = !store.getApiKey().isNullOrBlank()))
+    val auth: StateFlow<AuthUiState> = _auth.asStateFlow()
+
+    private val _chats = MutableStateFlow(ChatsUiState())
+    val chatsState: StateFlow<ChatsUiState> = _chats.asStateFlow()
+
+    private val _chat = MutableStateFlow(ChatUiState())
+    val chat: StateFlow<ChatUiState> = _chat.asStateFlow()
+
+    private val _openUrl = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    val openUrl: SharedFlow<String> = _openUrl.asSharedFlow()
+
+    fun saveAndCheckKey(rawKey: String) {
+        viewModelScope.launch {
+            _auth.update { it.copy(checking = true, error = null) }
+            try {
+                store.setApiKey(rawKey)
+                val me = api.me()
+                _auth.update {
+                    it.copy(hasKey = true, checking = false, me = me, error = null)
+                }
+            } catch (e: Exception) {
+                store.clear()
+                _auth.update {
+                    it.copy(hasKey = false, checking = false, me = null, error = friendlyError(e))
+                }
+            }
+        }
+    }
+
+    fun logout() {
+        store.clear()
+        chats.clearAll()
+        queues.clear()
+        busyChats.clear()
+        statusByChat.clear()
+        _auth.value = AuthUiState(hasKey = false)
+        _chats.value = ChatsUiState()
+        _chat.value = ChatUiState()
+    }
+
+    fun refreshChats() {
+        viewModelScope.launch {
+            _chats.update { it.copy(loading = true, error = null) }
+            try {
+                val page = api.listAgents()
+                _chats.update {
+                    it.copy(
+                        loading = false,
+                        items = page.items,
+                        error = null,
+                        busyChatIds = busyChats.toSet(),
+                    )
+                }
+            } catch (e: Exception) {
+                _chats.update { it.copy(loading = false, error = friendlyError(e)) }
+            }
+        }
+    }
+
+    fun openNewChat() {
+        _chat.value = ChatUiState(
+            chatId = null,
+            title = "Новый чат",
+            messages = emptyList(),
+        )
+    }
+
+    fun openChat(chatId: String) {
+        viewModelScope.launch {
+            val cached = chats.getMessages(chatId)
+            _chat.update {
+                it.copy(
+                    chatId = chatId,
+                    loading = true,
+                    error = null,
+                    messages = cached,
+                    agentBusy = busyChats.contains(chatId),
+                    agentStatus = statusByChat[chatId],
+                    queueSize = queues[chatId]?.size ?: 0,
+                    submitting = false,
+                )
+            }
+            try {
+                val agent = api.getAgent(chatId)
+                val remote = api.loadRunHistory(chatId)
+                val fromServer = remote.map { run ->
+                    val text = when {
+                        !run.result.isNullOrBlank() -> run.result
+                        run.status == "FINISHED" -> "(пустой ответ)"
+                        !run.status.isNullOrBlank() -> "Статус: ${run.status}"
+                        else -> "(нет текста)"
+                    }
+                    ChatMessage(
+                        id = "run_${run.id}",
+                        role = "assistant",
+                        text = text.orEmpty(),
+                        runId = run.id,
+                        createdAt = parseIsoMillis(run.createdAt),
+                    )
+                }
+                val merged = mergeHistory(chats.getMessages(chatId), fromServer)
+                if (merged.isNotEmpty()) {
+                    chats.saveMessages(chatId, merged)
+                }
+                publishChat(
+                    chatId = chatId,
+                    messages = merged,
+                    title = agent.name ?: "Чат",
+                    error = if (merged.isEmpty()) {
+                        "История пуста. В API нет сохранённых ответов для этого чата."
+                    } else {
+                        null
+                    },
+                    loading = false,
+                )
+            } catch (e: Exception) {
+                publishChat(
+                    chatId = chatId,
+                    messages = cached,
+                    error = friendlyError(e),
+                    loading = false,
+                )
+            }
+        }
+    }
+
+    private fun mergeHistory(
+        local: List<ChatMessage>,
+        remoteAssistant: List<ChatMessage>,
+    ): List<ChatMessage> {
+        if (local.isEmpty()) return remoteAssistant
+        if (remoteAssistant.isEmpty()) return local
+
+        val byRunId = remoteAssistant
+            .mapNotNull { msg -> msg.runId?.let { it to msg } }
+            .toMap()
+
+        val usedRunIds = mutableSetOf<String>()
+        val merged = local.map { msg ->
+            val runId = msg.runId
+            if (msg.role == "assistant" && !runId.isNullOrBlank() && byRunId.containsKey(runId)) {
+                usedRunIds += runId
+                val remote = byRunId.getValue(runId)
+                if (msg.pending || isProgressText(msg.text) || msg.text.isBlank()) remote else msg
+            } else {
+                msg
+            }
+        }.toMutableList()
+
+        remoteAssistant
+            .filter { it.runId == null || it.runId !in usedRunIds }
+            .filter { remote ->
+                local.none { localMsg ->
+                    localMsg.role == "assistant" &&
+                        localMsg.text == remote.text &&
+                        localMsg.text.isNotBlank()
+                }
+            }
+            .forEach { merged.add(it) }
+
+        return if (merged.any { it.createdAt > 0L }) {
+            merged.sortedBy { it.createdAt }
+        } else {
+            merged
+        }
+    }
+
+    private fun isProgressText(text: String): Boolean =
+        text == "Думаю…" ||
+            text.startsWith("Агент:") ||
+            text.startsWith("Статус:")
+
+    private fun parseIsoMillis(iso: String?): Long {
+        if (iso.isNullOrBlank()) return 0L
+        return runCatching { Instant.parse(iso).toEpochMilli() }.getOrDefault(0L)
+    }
+
+    fun send(
+        text: String,
+        attachments: List<PendingAttachment> = emptyList(),
+        onCreated: ((String) -> Unit)? = null,
+    ) {
+        val trimmed = text.trim()
+        if (trimmed.isBlank() && attachments.isEmpty()) return
+        val promptText = trimmed.ifBlank { "Смотри вложение." }
+        val currentId = _chat.value.chatId
+
+        if (!currentId.isNullOrBlank() && busyChats.contains(currentId)) {
+            enqueue(currentId, promptText, attachments)
+            return
+        }
+
+        viewModelScope.launch {
+            if (currentId.isNullOrBlank()) {
+                startNewChat(promptText, attachments, onCreated)
+            } else {
+                runChatTurn(currentId, promptText, attachments)
+            }
+        }
+    }
+
+    fun downloadArtifact(path: String) {
+        val chatId = _chat.value.chatId ?: return
+        viewModelScope.launch {
+            try {
+                val link = api.downloadArtifact(chatId, path)
+                _openUrl.emit(link.url)
+            } catch (e: Exception) {
+                touchUi { it.copy(error = friendlyError(e)) }
+            }
+        }
+    }
+
+    private fun enqueue(
+        chatId: String,
+        text: String,
+        attachments: List<PendingAttachment> = emptyList(),
+    ) {
+        val item = QueuedPrompt(
+            messageId = UUID.randomUUID().toString(),
+            text = text,
+            attachments = attachments,
+        )
+        queues.getOrPut(chatId) { ArrayDeque() }.addLast(item)
+        val queuedMsg = ChatMessage(
+            id = item.messageId,
+            role = "user",
+            text = text,
+            queued = true,
+            imageUris = attachments.map { it.uri },
+        )
+        chats.append(chatId, queuedMsg)
+        publishChat(
+            chatId = chatId,
+            messages = chats.getMessages(chatId),
+            queueSize = queues[chatId]?.size ?: 0,
+            agentBusy = true,
+            agentStatus = statusByChat[chatId] ?: "занят, сообщение в очереди",
+        )
+    }
+
+    private suspend fun startNewChat(
+        text: String,
+        attachments: List<PendingAttachment>,
+        onCreated: ((String) -> Unit)?,
+    ) {
+        touchUi { it.copy(submitting = true, error = null) }
+        val images = runCatching {
+            AttachmentCodec.toPromptImages(appContext, attachments)
+        }.getOrDefault(emptyList())
+        if (attachments.isNotEmpty() && images.isEmpty()) {
+            touchUi {
+                it.copy(
+                    submitting = false,
+                    error = "Вложение: только PNG/JPEG/GIF/WEBP до 15 МБ, макс. 5 шт.",
+                )
+            }
+            return
+        }
+        val userMsg = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            role = "user",
+            text = text,
+            imageUris = attachments.map { it.uri },
+        )
+        val pendingAssistant = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            role = "assistant",
+            text = "Агент: создаю чат…",
+            pending = true,
+        )
+        touchUi {
+            it.copy(
+                messages = listOf(userMsg, pendingAssistant),
+                title = text.take(40),
+                submitting = true,
+                agentBusy = true,
+                agentStatus = "создаю чат…",
+            )
+        }
+        try {
+            val created = api.createChat(text, images)
+            val chatId = created.agent?.id
+                ?: throw ApiException(500, "Чат создан без id")
+            val runId = created.run?.id
+            chats.saveMessages(chatId, listOf(userMsg, pendingAssistant))
+            busyChats.add(chatId)
+            refreshBusyInList()
+            publishChat(
+                chatId = chatId,
+                messages = chats.getMessages(chatId),
+                title = created.agent?.name ?: text.take(40),
+                submitting = false,
+                agentBusy = true,
+                agentStatus = "запуск…",
+                clearError = true,
+            )
+            onCreated?.invoke(chatId)
+            refreshChats()
+            awaitAssistant(
+                chatId = chatId,
+                runId = runId,
+                pendingId = pendingAssistant.id,
+                notifyTitle = created.agent?.name ?: text.take(40),
+            )
+            drainQueue(chatId)
+        } catch (e: Exception) {
+            touchUi {
+                it.copy(
+                    submitting = false,
+                    agentBusy = false,
+                    agentStatus = null,
+                    error = friendlyError(e),
+                )
+            }
+        }
+    }
+
+    private suspend fun runChatTurn(
+        chatId: String,
+        text: String,
+        attachments: List<PendingAttachment>,
+    ) {
+        val mutex = chatLocks.getOrPut(chatId) { Mutex() }
+        mutex.withLock {
+            if (busyChats.contains(chatId)) {
+                enqueue(chatId, text, attachments)
+                return
+            }
+            busyChats.add(chatId)
+            refreshBusyInList()
+            touchUiSubmitting(chatId, true)
+            val images = runCatching {
+                AttachmentCodec.toPromptImages(appContext, attachments)
+            }.getOrDefault(emptyList())
+            if (attachments.isNotEmpty() && images.isEmpty()) {
+                busyChats.remove(chatId)
+                refreshBusyInList()
+                touchUi {
+                    it.copy(
+                        submitting = false,
+                        agentBusy = false,
+                        error = "Вложение: только PNG/JPEG/GIF/WEBP до 15 МБ, макс. 5 шт.",
+                    )
+                }
+                return
+            }
+            val userMsg = ChatMessage(
+                id = UUID.randomUUID().toString(),
+                role = "user",
+                text = text,
+                imageUris = attachments.map { it.uri },
+            )
+            val pendingAssistant = ChatMessage(
+                id = UUID.randomUUID().toString(),
+                role = "assistant",
+                text = "Агент: отправляю…",
+                pending = true,
+            )
+            chats.append(chatId, userMsg)
+            publishChat(
+                chatId = chatId,
+                messages = chats.getMessages(chatId),
+                submitting = true,
+                agentBusy = true,
+                agentStatus = "отправляю…",
+            )
+            try {
+                chats.append(chatId, pendingAssistant)
+                publishChat(chatId = chatId, messages = chats.getMessages(chatId))
+                val response = api.sendMessage(chatId, text, images)
+                val runId = response.run?.id ?: response.runId
+                touchUiSubmitting(chatId, false)
+                awaitAssistant(
+                    chatId = chatId,
+                    runId = runId,
+                    pendingId = pendingAssistant.id,
+                    notifyTitle = _chat.value.title,
+                )
+                drainQueue(chatId)
+            } catch (e: Exception) {
+                chats.replace(
+                    chatId,
+                    pendingAssistant.id,
+                    pendingAssistant.copy(
+                        text = "Ошибка: ${friendlyError(e)}",
+                        pending = false,
+                    ),
+                )
+                publishChat(
+                    chatId = chatId,
+                    messages = chats.getMessages(chatId),
+                    submitting = false,
+                    agentBusy = false,
+                    agentStatus = null,
+                    error = friendlyError(e),
+                    clearError = true,
+                )
+                busyChats.remove(chatId)
+                refreshBusyInList()
+            }
+        }
+    }
+
+    private suspend fun drainQueue(chatId: String) {
+        while (true) {
+            val next = synchronized(queues.getOrPut(chatId) { ArrayDeque() }) {
+                queues[chatId]?.removeFirstOrNull()
+            } ?: break
+            chats.replace(
+                chatId,
+                next.messageId,
+                ChatMessage(
+                    id = next.messageId,
+                    role = "user",
+                    text = next.text,
+                    queued = false,
+                    imageUris = next.attachments.map { it.uri },
+                ),
+            )
+            publishChat(
+                chatId = chatId,
+                messages = chats.getMessages(chatId),
+                queueSize = queues[chatId]?.size ?: 0,
+                agentBusy = true,
+                agentStatus = "беру из очереди…",
+            )
+            val pendingAssistant = ChatMessage(
+                id = UUID.randomUUID().toString(),
+                role = "assistant",
+                text = "Агент: отправляю…",
+                pending = true,
+            )
+            chats.append(chatId, pendingAssistant)
+            publishChat(
+                chatId = chatId,
+                messages = chats.getMessages(chatId),
+                agentBusy = true,
+                agentStatus = "отправляю…",
+                queueSize = queues[chatId]?.size ?: 0,
+            )
+            try {
+                val images = AttachmentCodec.toPromptImages(appContext, next.attachments)
+                val response = api.sendMessage(chatId, next.text, images)
+                val runId = response.run?.id ?: response.runId
+                awaitAssistant(
+                    chatId = chatId,
+                    runId = runId,
+                    pendingId = pendingAssistant.id,
+                    notifyTitle = _chat.value.title,
+                )
+            } catch (e: Exception) {
+                chats.replace(
+                    chatId,
+                    pendingAssistant.id,
+                    pendingAssistant.copy(
+                        text = "Ошибка: ${friendlyError(e)}",
+                        pending = false,
+                    ),
+                )
+                publishChat(
+                    chatId = chatId,
+                    messages = chats.getMessages(chatId),
+                    error = friendlyError(e),
+                    clearError = true,
+                    agentBusy = false,
+                    agentStatus = null,
+                    queueSize = queues[chatId]?.size ?: 0,
+                )
+                busyChats.remove(chatId)
+                refreshBusyInList()
+                return
+            }
+        }
+        busyChats.remove(chatId)
+        statusByChat.remove(chatId)
+        refreshBusyInList()
+        publishChat(
+            chatId = chatId,
+            messages = chats.getMessages(chatId),
+            agentBusy = false,
+            agentStatus = null,
+            queueSize = 0,
+            submitting = false,
+        )
+    }
+
+    private suspend fun awaitAssistant(
+        chatId: String,
+        runId: String?,
+        pendingId: String,
+        notifyTitle: String,
+    ) {
+        if (runId.isNullOrBlank()) {
+            val failed = ChatMessage(
+                id = pendingId,
+                role = "assistant",
+                text = "Не получил run id. Обнови чат позже.",
+            )
+            chats.replace(chatId, pendingId, failed)
+            publishChat(chatId = chatId, messages = chats.getMessages(chatId))
+            return
+        }
+        AgentKeepAliveService.acquire(appContext, "Агент: создаётся…")
+        try {
+            seedKnownArtifacts(chatId)
+            setAgentStatus(chatId, pendingId, "CREATING")
+            val run = api.waitForRun(chatId, runId) { status ->
+                setAgentStatus(chatId, pendingId, status)
+            }
+            val text = when {
+                !run.result.isNullOrBlank() -> run.result
+                run.status == "FINISHED" -> "(пустой ответ)"
+                else -> "Статус: ${run.status}. Подожди и обнови чат."
+            }
+            val downloads = loadNewArtifacts(chatId)
+            val assistant = ChatMessage(
+                id = pendingId,
+                role = "assistant",
+                text = text.orEmpty(),
+                runId = runId,
+                pending = false,
+                downloads = downloads,
+            )
+            chats.replace(chatId, pendingId, assistant)
+            publishChat(
+                chatId = chatId,
+                messages = chats.getMessages(chatId),
+                error = null,
+                clearError = true,
+            )
+            if (!AppForeground.isForeground) {
+                replyNotifier.notifyReply(
+                    chatId = chatId,
+                    title = notifyTitle.ifBlank { "Cursor Phone" },
+                    preview = text.orEmpty(),
+                )
+            }
+        } finally {
+            AgentKeepAliveService.release(appContext)
+        }
+    }
+
+    private suspend fun seedKnownArtifacts(chatId: String) {
+        val known = knownArtifacts.getOrPut(chatId) { mutableSetOf() }
+        val page = runCatching { api.listArtifacts(chatId) }.getOrNull() ?: return
+        page.items.forEach { known.add(it.path) }
+    }
+
+    private suspend fun loadNewArtifacts(chatId: String): List<ArtifactLink> {
+        val page = runCatching { api.listArtifacts(chatId) }.getOrNull() ?: return emptyList()
+        val known = knownArtifacts.getOrPut(chatId) { mutableSetOf() }
+        val fresh = page.items.filter { known.add(it.path) }
+        return fresh.map { item ->
+            val name = item.path.substringAfterLast('/')
+            ArtifactLink(path = item.path, label = "Скачать $name")
+        }
+    }
+
+    private fun setAgentStatus(chatId: String, pendingId: String, status: String) {
+        val label = humanStatus(status)
+        statusByChat[chatId] = label
+        AgentKeepAliveService.update(appContext, "Агент: $label")
+        val progress = ChatMessage(
+            id = pendingId,
+            role = "assistant",
+            text = "Агент: $label",
+            pending = true,
+            runId = null,
+        )
+        val current = chats.getMessages(chatId)
+        val hasPending = current.any { it.id == pendingId }
+        if (hasPending) {
+            chats.replace(chatId, pendingId, progress)
+        } else {
+            chats.saveMessages(chatId, current + progress)
+        }
+        publishChat(
+            chatId = chatId,
+            messages = chats.getMessages(chatId),
+            agentBusy = true,
+            agentStatus = label,
+            queueSize = queues[chatId]?.size ?: 0,
+        )
+    }
+
+    private fun humanStatus(raw: String): String = when (raw.uppercase()) {
+        "CREATING" -> "создаётся…"
+        "RUNNING" -> "думает / работает…"
+        "WAITING_FOR_BACKGROUND_WORK" -> "фоновые задачи…"
+        "FINISHED" -> "готово"
+        "ERROR" -> "ошибка"
+        "CANCELLED" -> "отменён"
+        "EXPIRED" -> "истёк"
+        else -> raw.lowercase()
+    }
+
+    private fun publishChat(
+        chatId: String,
+        messages: List<ChatMessage>? = null,
+        title: String? = null,
+        error: String? = null,
+        clearError: Boolean = false,
+        loading: Boolean? = null,
+        submitting: Boolean? = null,
+        agentBusy: Boolean? = null,
+        agentStatus: String? = null,
+        queueSize: Int? = null,
+    ) {
+        _chat.update { state ->
+            if (state.chatId != null && state.chatId != chatId) {
+                state
+            } else {
+                state.copy(
+                    chatId = chatId,
+                    messages = messages ?: state.messages,
+                    title = title ?: state.title,
+                    error = when {
+                        clearError -> error
+                        error != null -> error
+                        else -> state.error
+                    },
+                    loading = loading ?: state.loading,
+                    submitting = submitting ?: state.submitting,
+                    agentBusy = agentBusy ?: busyChats.contains(chatId),
+                    agentStatus = agentStatus ?: statusByChat[chatId],
+                    queueSize = queueSize ?: (queues[chatId]?.size ?: 0),
+                )
+            }
+        }
+    }
+
+    private fun touchUi(block: (ChatUiState) -> ChatUiState) {
+        _chat.update(block)
+    }
+
+    private fun touchUiSubmitting(chatId: String, submitting: Boolean) {
+        _chat.update { state ->
+            if (state.chatId != null && state.chatId != chatId) state
+            else state.copy(submitting = submitting)
+        }
+    }
+
+    private fun refreshBusyInList() {
+        _chats.update { it.copy(busyChatIds = busyChats.toSet()) }
+    }
+
+    private fun friendlyError(e: Exception): String = when (e) {
+        is ApiException -> when (e.code) {
+            401, 403 -> "Нет доступа. Проверь API-ключ и план (Cloud Agents)."
+            404 -> "Чат не найден."
+            409 -> "Агент ещё занят — сообщение поставлено в очередь."
+            else -> "Ошибка ${e.code}: ${e.message}"
+        }
+        else -> e.message ?: e.javaClass.simpleName
+    }
+
+    private data class QueuedPrompt(
+        val messageId: String,
+        val text: String,
+        val attachments: List<PendingAttachment> = emptyList(),
+    )
+}
