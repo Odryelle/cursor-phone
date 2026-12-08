@@ -18,8 +18,10 @@
 
 ## Планы
 
-Публичная доска задач и статусы появятся позже (GitHub Projects / Issues). Сейчас в скоупе:
+Трекер: [Issues](https://github.com/Odryelle/cursor-phone/issues) (без Jira).
 
-- английский интерфейс
-- release / LTS-сборка (не debug)
-- правки по результатам код-ревью (очередь, фон, вложения)
+1. **[Стабилизация](https://github.com/Odryelle/cursor-phone/issues/1)** — очередь, фон/уведомления, logout, вложения, защита от двойного создания чата ([#4](https://github.com/Odryelle/cursor-phone/issues/4)–[#9](https://github.com/Odryelle/cursor-phone/issues/9))
+2. **[Английский интерфейс](https://github.com/Odryelle/cursor-phone/issues/2)** — UI, справка, журнал изменений; русский остаётся
+3. **[Release / LTS](https://github.com/Odryelle/cursor-phone/issues/3)** — подписанная сборка не debug
+
+Статус задачи смотрите в Issue (Open / Closed). Medium/Low из код-ревью — после стабилизации.
