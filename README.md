@@ -18,10 +18,11 @@
 
 ## Планы
 
-Трекер: [Issues](https://github.com/Odryelle/cursor-phone/issues) (без Jira).
+Трекер: [Issues](https://github.com/Odryelle/cursor-phone/issues) (без Jira).  
+Подробнее: [docs/roadmap.md](docs/roadmap.md), бизнес-описания в [docs/](docs/).
 
-1. **[Стабилизация](https://github.com/Odryelle/cursor-phone/issues/1)** — очередь, фон/уведомления, logout, вложения, защита от двойного создания чата ([#4](https://github.com/Odryelle/cursor-phone/issues/4)–[#9](https://github.com/Odryelle/cursor-phone/issues/9))
-2. **[Английский интерфейс](https://github.com/Odryelle/cursor-phone/issues/2)** — UI, справка, журнал изменений; русский остаётся
-3. **[Release / LTS](https://github.com/Odryelle/cursor-phone/issues/3)** — подписанная сборка не debug
+1. **[Стабилизация](https://github.com/Odryelle/cursor-phone/issues/1)** — [BO-01](docs/BO-01-stabilizaciya.md); задачи [#4](https://github.com/Odryelle/cursor-phone/issues/4)–[#9](https://github.com/Odryelle/cursor-phone/issues/9)
+2. **[Английский интерфейс](https://github.com/Odryelle/cursor-phone/issues/2)** — [BO-02](docs/BO-02-english.md)
+3. **[Release / LTS](https://github.com/Odryelle/cursor-phone/issues/3)** — [BO-03](docs/BO-03-lts.md)
 
-Статус задачи смотрите в Issue (Open / Closed). Medium/Low из код-ревью — после стабилизации.
+Статус: Open / Closed у Issue. Medium/Low из код-ревью — после стабилизации.
