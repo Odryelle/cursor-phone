@@ -4,6 +4,7 @@
 
 - Доска: https://github.com/users/Odryelle/projects/1  
 - Issues: https://github.com/Odryelle/cursor-phone/issues  
+- Идеи без срока: [ideas.md](ideas.md)  
 
 ## Issue: Open / Closed
 

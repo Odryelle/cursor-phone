@@ -20,7 +20,7 @@
 
 - Доска статусов: [Cursor Phone Project](https://github.com/users/Odryelle/projects/1) (колонки Todo → In Progress → Done)
 - Список задач: [Issues](https://github.com/Odryelle/cursor-phone/issues)
-- Описание: [docs/roadmap.md](docs/roadmap.md), BO в [docs/](docs/)
+- Описание: [docs/roadmap.md](docs/roadmap.md), BO в [docs/](docs/), идеи: [docs/ideas.md](docs/ideas.md)
 
 1. **[Стабилизация](https://github.com/Odryelle/cursor-phone/issues/1)** — [BO-01](docs/BO-01-stabilizaciya.md); [#4](https://github.com/Odryelle/cursor-phone/issues/4)–[#9](https://github.com/Odryelle/cursor-phone/issues/9)
 2. **[Английский интерфейс](https://github.com/Odryelle/cursor-phone/issues/2)** — [BO-02](docs/BO-02-english.md)
