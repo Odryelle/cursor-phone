@@ -2,6 +2,8 @@
 
 Неофициальный Android-клиент для [Cloud Agents API](https://cursor.com/docs/cloud-agent/api/endpoints).
 
+Автор: [Odryelle](https://github.com/Odryelle)
+
 ## Что умеет
 
 - вход по API-ключу Cursor; ключ хранится на устройстве в зашифрованном виде

@@ -17,6 +17,10 @@ object AppDocs {
     const val SHORT_ABOUT =
         "Чат с облачными агентами Cursor с телефона. Ключ API хранится только на устройстве."
 
+    const val ABOUT_AUTHOR_LABEL = "Автор"
+    const val ABOUT_AUTHOR_NAME = "Odryelle"
+    const val ABOUT_AUTHOR_URL = "https://github.com/Odryelle"
+
     /** Текст первой вкладки «О программе» — про вход и API-ключ. */
     val ABOUT_LOGIN =
         """

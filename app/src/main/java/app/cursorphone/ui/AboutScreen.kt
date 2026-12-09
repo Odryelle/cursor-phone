@@ -36,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -108,6 +109,19 @@ private fun AboutTab() {
                 Text(
                     AppDocs.SHORT_ABOUT,
                     modifier = Modifier.padding(top = 8.dp),
+                )
+            }
+        }
+        item {
+            val uriHandler = LocalUriHandler.current
+            InfoCard {
+                Text(AppDocs.ABOUT_AUTHOR_LABEL, fontWeight = FontWeight.SemiBold)
+                Text(
+                    AppDocs.ABOUT_AUTHOR_NAME,
+                    modifier = Modifier
+                        .padding(top = 6.dp)
+                        .clickable { uriHandler.openUri(AppDocs.ABOUT_AUTHOR_URL) },
+                    color = MaterialTheme.colorScheme.primary,
                 )
             }
         }
