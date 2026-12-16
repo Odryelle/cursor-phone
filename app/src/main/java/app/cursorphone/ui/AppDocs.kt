@@ -95,6 +95,16 @@ object AppDocs {
      */
     val changelog: List<ChangelogEntry> = listOf(
         ChangelogEntry(
+            version = "0.1.9",
+            date = "16.12.2026",
+            added = listOf(
+                "Автор Odryelle на экране «О программе» (ссылка на GitHub)",
+            ),
+            fixed = listOf(
+                "Падение при открытии чата с повторяющимися сообщениями одного run",
+            ),
+        ),
+        ChangelogEntry(
             version = "0.1.8",
             date = "26.11.2026",
             added = listOf(

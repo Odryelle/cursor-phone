@@ -202,26 +202,34 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         local: List<ChatMessage>,
         remoteAssistant: List<ChatMessage>,
     ): List<ChatMessage> {
-        if (local.isEmpty()) return remoteAssistant
-        if (remoteAssistant.isEmpty()) return local
+        val remoteUnique = remoteAssistant.distinctBy { it.id }
+        if (local.isEmpty()) return dedupeMessages(remoteUnique)
+        if (remoteUnique.isEmpty()) return dedupeMessages(local)
 
-        val byRunId = remoteAssistant
+        val byRunId = remoteUnique
             .mapNotNull { msg -> msg.runId?.let { it to msg } }
             .toMap()
 
         val usedRunIds = mutableSetOf<String>()
-        val merged = local.map { msg ->
+        val merged = mutableListOf<ChatMessage>()
+        for (msg in local) {
             val runId = msg.runId
             if (msg.role == "assistant" && !runId.isNullOrBlank() && byRunId.containsKey(runId)) {
+                // Один run — одно сообщение; иначе LazyColumn падает на одинаковых key.
+                if (runId in usedRunIds) continue
                 usedRunIds += runId
                 val remote = byRunId.getValue(runId)
-                if (msg.pending || isProgressText(msg.text) || msg.text.isBlank()) remote else msg
+                merged += if (msg.pending || isProgressText(msg.text) || msg.text.isBlank()) {
+                    remote
+                } else {
+                    msg
+                }
             } else {
-                msg
+                merged += msg
             }
-        }.toMutableList()
+        }
 
-        remoteAssistant
+        remoteUnique
             .filter { it.runId == null || it.runId !in usedRunIds }
             .filter { remote ->
                 local.none { localMsg ->
@@ -232,10 +240,43 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
             .forEach { merged.add(it) }
 
-        return if (merged.any { it.createdAt > 0L }) {
-            merged.sortedBy { it.createdAt }
+        return dedupeMessages(merged)
+    }
+
+    /** Уникальные id (и runId у ответов) — защита от краша LazyColumn. */
+    private fun dedupeMessages(messages: List<ChatMessage>): List<ChatMessage> {
+        val byId = LinkedHashMap<String, ChatMessage>()
+        for (msg in messages) {
+            val prev = byId[msg.id]
+            byId[msg.id] = pickBetterMessage(prev, msg)
+        }
+        val byRun = LinkedHashMap<String, ChatMessage>()
+        val withoutRun = mutableListOf<ChatMessage>()
+        for (msg in byId.values) {
+            val runId = msg.runId
+            if (msg.role == "assistant" && !runId.isNullOrBlank()) {
+                byRun[runId] = pickBetterMessage(byRun[runId], msg)
+            } else {
+                withoutRun += msg
+            }
+        }
+        val result = withoutRun + byRun.values
+        return if (result.any { it.createdAt > 0L }) {
+            result.sortedBy { it.createdAt }
         } else {
-            merged
+            result
+        }
+    }
+
+    private fun pickBetterMessage(a: ChatMessage?, b: ChatMessage): ChatMessage {
+        if (a == null) return b
+        val aWeak = a.pending || isProgressText(a.text) || a.text.isBlank()
+        val bWeak = b.pending || isProgressText(b.text) || b.text.isBlank()
+        return when {
+            aWeak && !bWeak -> b
+            !aWeak && bWeak -> a
+            b.createdAt >= a.createdAt -> b
+            else -> a
         }
     }
 
