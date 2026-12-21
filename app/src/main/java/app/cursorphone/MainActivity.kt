@@ -122,18 +122,20 @@ class MainActivity : ComponentActivity() {
                                 vm.openChat(id)
                             }
                         }
+                        val onCreated: (String) -> Unit = { createdId ->
+                            nav.navigate("chat/$createdId") {
+                                popUpTo("chats")
+                                launchSingleTop = true
+                            }
+                        }
                         ChatScreen(
                             state = chat,
                             onBack = { nav.popBackStack() },
                             onSend = { text, attachments ->
-                                vm.send(text, attachments) { createdId ->
-                                    nav.navigate("chat/$createdId") {
-                                        popUpTo("chats")
-                                        launchSingleTop = true
-                                    }
-                                }
+                                vm.send(text, attachments, onCreated)
                             },
                             onDownload = vm::downloadArtifact,
+                            onRetry = { messageId -> vm.retry(messageId, onCreated) },
                         )
                     }
                 }

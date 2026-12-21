@@ -1,6 +1,7 @@
 package app.cursorphone.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -55,6 +56,8 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -76,6 +79,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -102,6 +106,9 @@ import app.cursorphone.data.ChatMessage
 import app.cursorphone.data.PendingAttachment
 import app.cursorphone.voice.ReplySpeaker
 import app.cursorphone.voice.SpeechDictation
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val SoftCard = RoundedCornerShape(22.dp)
 private val SoftField = RoundedCornerShape(20.dp)
@@ -317,11 +324,14 @@ fun ChatScreen(
     onBack: () -> Unit,
     onSend: (String, List<PendingAttachment>) -> Unit,
     onDownload: (String) -> Unit,
+    onRetry: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var draft by remember { mutableStateOf("") }
     var pendingAttachments by remember { mutableStateOf<List<PendingAttachment>>(emptyList()) }
+    var pendingTexts by remember { mutableStateOf<List<PendingTextFile>>(emptyList()) }
+    var attachMenuOpen by remember { mutableStateOf(false) }
     var listening by remember { mutableStateOf(false) }
     // Микрофон и озвучка независимы: можно сказать голосом и читать ответ глазами.
     var autoSpeak by remember { mutableStateOf(false) }
@@ -329,6 +339,7 @@ fun ChatScreen(
     var voiceError by remember { mutableStateOf<String?>(null) }
     var lastSpokenId by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
 
     val speaker = remember { ReplySpeaker(context) }
     DisposableEffect(Unit) {
@@ -366,24 +377,88 @@ fun ChatScreen(
             Toast.makeText(context, "Максимум 5 картинок", Toast.LENGTH_SHORT).show()
             return@rememberLauncherForActivityResult
         }
-        val added = uris.take(room).mapNotNull { uri ->
-            val mime = AttachmentCodec.normalizeMime(
-                context.contentResolver.getType(uri),
-            ) ?: return@mapNotNull null
-            PendingAttachment(
-                uri = uri.toString(),
-                mimeType = mime,
-                name = queryDisplayName(context, uri) ?: "image",
-            )
+        scope.launch {
+            val added = withContext(Dispatchers.IO) {
+                uris.take(room).mapNotNull { uri ->
+                    val name = queryDisplayName(context, uri)
+                    val mime = AttachmentCodec.detectImageMime(
+                        context,
+                        uri,
+                        context.contentResolver.getType(uri),
+                        name,
+                    ) ?: return@mapNotNull null
+                    PendingAttachment(
+                        uri = uri.toString(),
+                        mimeType = mime,
+                        name = name ?: "image",
+                    )
+                }
+            }
+            if (added.isEmpty()) {
+                Toast.makeText(
+                    context,
+                    "Только PNG/JPEG/GIF/WEBP до 15 МБ",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            } else {
+                pendingAttachments = pendingAttachments + added
+            }
         }
-        if (added.isEmpty()) {
-            Toast.makeText(
-                context,
-                "Только PNG/JPEG/GIF/WEBP до 15 МБ",
-                Toast.LENGTH_SHORT,
-            ).show()
-        } else {
-            pendingAttachments = pendingAttachments + added
+    }
+
+    val pickFiles = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val images = mutableListOf<PendingAttachment>()
+            val texts = mutableListOf<PendingTextFile>()
+            var skipped = 0
+            var textBytes = pendingTexts.sumOf { it.size }
+            withContext(Dispatchers.IO) {
+                for (uri in uris) {
+                    val name = queryDisplayName(context, uri) ?: "file"
+                    val mime = context.contentResolver.getType(uri)
+                    val imageMime = AttachmentCodec.detectImageMime(context, uri, mime, name)
+                    when {
+                        imageMime != null -> {
+                            // Без постоянного доступа «Повторить» после перезапуска не прочитает картинку.
+                            runCatching {
+                                context.contentResolver.takePersistableUriPermission(
+                                    uri,
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                                )
+                            }
+                            images += PendingAttachment(
+                                uri = uri.toString(),
+                                mimeType = imageMime,
+                                name = name,
+                            )
+                        }
+                        isTextFile(name, mime) -> {
+                            val file = readTextFile(context, uri, name)
+                            if (file == null || textBytes + file.size > MAX_TEXT_TOTAL_BYTES) {
+                                skipped++
+                            } else {
+                                textBytes += file.size
+                                texts += file
+                            }
+                        }
+                        else -> skipped++
+                    }
+                }
+            }
+            val imageRoom = (5 - pendingAttachments.size).coerceAtLeast(0)
+            if (images.size > imageRoom) skipped += images.size - imageRoom
+            pendingAttachments = pendingAttachments + images.take(imageRoom)
+            pendingTexts = pendingTexts + texts
+            if (skipped > 0) {
+                Toast.makeText(
+                    context,
+                    "Не добавлено: $skipped. Поддерживаются картинки (до 5) и текстовые файлы до 200 КБ",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
         }
     }
 
@@ -425,11 +500,12 @@ fun ChatScreen(
     }
 
     fun submitDraft() {
-        val text = draft
+        val text = withTextFiles(draft, pendingTexts)
         val files = pendingAttachments
         if (text.isBlank() && files.isEmpty()) return
         draft = ""
         pendingAttachments = emptyList()
+        pendingTexts = emptyList()
         onSend(text, files)
     }
 
@@ -481,8 +557,16 @@ fun ChatScreen(
                         .navigationBarsPadding()
                         .imePadding(),
                 ) {
+                    val warning = state.warning
+                    if (warning != null) {
+                        Text(
+                            text = warning,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        )
+                    }
                     val banner = state.error ?: voiceError
-                    if (banner != null) {
+                    if (banner != null && banner != warning) {
                         Text(
                             text = banner,
                             color = MaterialTheme.colorScheme.error,
@@ -613,6 +697,43 @@ fun ChatScreen(
                             }
                         }
                     }
+                    if (pendingTexts.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            pendingTexts.forEach { file ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(start = 10.dp),
+                                    ) {
+                                        Text(
+                                            file.name,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                        )
+                                        IconButton(
+                                            onClick = { pendingTexts = pendingTexts - file },
+                                            modifier = Modifier.size(32.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Close,
+                                                contentDescription = "Убрать",
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -643,15 +764,37 @@ fun ChatScreen(
                                 },
                             )
                         }
-                        IconButton(
-                            onClick = { pickImages.launch("image/*") },
-                            enabled = !listening && pendingAttachments.size < 5,
-                        ) {
-                            Icon(
-                                Icons.Default.AttachFile,
-                                contentDescription = "Вложение",
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
+                        Box {
+                            IconButton(
+                                onClick = { attachMenuOpen = true },
+                                enabled = !listening,
+                            ) {
+                                Icon(
+                                    Icons.Default.AttachFile,
+                                    contentDescription = "Вложение",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = attachMenuOpen,
+                                onDismissRequest = { attachMenuOpen = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Фото") },
+                                    enabled = pendingAttachments.size < 5,
+                                    onClick = {
+                                        attachMenuOpen = false
+                                        pickImages.launch("image/*")
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Файл") },
+                                    onClick = {
+                                        attachMenuOpen = false
+                                        pickFiles.launch(arrayOf("*/*"))
+                                    },
+                                )
+                            }
                         }
                         IconButton(
                             onClick = { pasteFromClipboard() },
@@ -684,8 +827,11 @@ fun ChatScreen(
                         )
                         IconButton(
                             onClick = { submitDraft() },
-                            enabled = (draft.isNotBlank() || pendingAttachments.isNotEmpty()) &&
-                                !listening,
+                            enabled = (
+                                draft.isNotBlank() ||
+                                    pendingAttachments.isNotEmpty() ||
+                                    pendingTexts.isNotEmpty()
+                                ) && !listening,
                             modifier = Modifier
                                 .clip(CircleShape)
                                 .background(MaterialTheme.colorScheme.primary),
@@ -742,6 +888,7 @@ fun ChatScreen(
                             speaker.speak(message.text)
                         },
                         onDownload = onDownload,
+                        onRetry = { onRetry(message.id) },
                     )
                 }
             }
@@ -754,6 +901,7 @@ private fun MessageBubble(
     message: ChatMessage,
     onSpeak: (() -> Unit)? = null,
     onDownload: (String) -> Unit = {},
+    onRetry: () -> Unit = {},
 ) {
     val mine = message.role == "user"
     val bubbles = chatBubbleColors()
@@ -880,6 +1028,33 @@ private fun MessageBubble(
                     modifier = Modifier.padding(top = 2.dp, start = 4.dp, end = 4.dp),
                 )
             }
+            if (message.failed) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(top = 2.dp),
+                ) {
+                    Text(
+                        text = "Не отправлено",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(start = 4.dp),
+                    )
+                    TextButton(
+                        onClick = onRetry,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "Повторить",
+                            modifier = Modifier.padding(start = 4.dp),
+                        )
+                    }
+                }
+            }
         }
         if (mine && canAct) {
             IconButton(
@@ -974,6 +1149,76 @@ private fun linkifyUrls(
             }
         }
     }
+}
+
+/** size — байты исходного файла, для общего лимита на сообщение. */
+private data class PendingTextFile(val name: String, val content: String, val size: Int)
+
+private const val MAX_TEXT_FILE_BYTES = 200 * 1024
+private const val MAX_TEXT_TOTAL_BYTES = 400 * 1024
+
+private val TEXT_FILE_EXTENSIONS = setOf(
+    "txt", "md", "markdown", "json", "csv", "tsv", "log", "xml", "yaml", "yml",
+    "ini", "conf", "properties", "kt", "kts", "java", "py", "js", "ts", "sql", "bsl", "html", "css",
+)
+
+private fun isTextFile(name: String, mime: String?): Boolean {
+    val type = mime?.lowercase().orEmpty()
+    if (type.startsWith("text/")) return true
+    if (type in setOf("application/json", "application/xml", "application/x-yaml")) return true
+    return name.substringAfterLast('.', "").lowercase() in TEXT_FILE_EXTENSIONS
+}
+
+private fun readTextFile(
+    context: android.content.Context,
+    uri: Uri,
+    name: String,
+): PendingTextFile? = runCatching {
+    context.contentResolver.openInputStream(uri)?.use { stream ->
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8 * 1024)
+        while (true) {
+            val read = stream.read(buffer)
+            if (read < 0) break
+            out.write(buffer, 0, read)
+            if (out.size() > MAX_TEXT_FILE_BYTES) return@use null
+        }
+        val bytes = out.toByteArray()
+        decodeText(bytes)?.let { PendingTextFile(name, it, bytes.size) }
+    }
+}.getOrNull()
+
+/** BOM → его кодировка; без BOM — строгий UTF-8, иначе windows-1251. Нулевые байты без BOM — бинарный файл. */
+private fun decodeText(bytes: ByteArray): String? {
+    fun at(i: Int) = if (i < bytes.size) bytes[i].toInt() and 0xFF else -1
+    return when {
+        at(0) == 0xEF && at(1) == 0xBB && at(2) == 0xBF ->
+            String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        at(0) == 0xFF && at(1) == 0xFE ->
+            String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+        at(0) == 0xFE && at(1) == 0xFF ->
+            String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        bytes.any { it == 0.toByte() } -> null
+        else -> try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(bytes))
+                .toString()
+        } catch (e: java.nio.charset.CharacterCodingException) {
+            String(bytes, charset("windows-1251"))
+        }
+    }
+}
+
+private fun withTextFiles(text: String, files: List<PendingTextFile>): String {
+    if (files.isEmpty()) return text
+    val blocks = files.joinToString("\n\n") { file ->
+        val longestTicks = Regex("`+").findAll(file.content).maxOfOrNull { it.value.length } ?: 0
+        val fence = "`".repeat(maxOf(3, longestTicks + 1))
+        "Файл: ${file.name}\n$fence\n${file.content.trimEnd()}\n$fence"
+    }
+    return if (text.isBlank()) blocks else "$text\n\n$blocks"
 }
 
 private fun queryDisplayName(context: android.content.Context, uri: Uri): String? {

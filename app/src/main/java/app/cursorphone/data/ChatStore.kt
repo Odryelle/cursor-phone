@@ -13,6 +13,8 @@ data class ChatMessage(
     val runId: String? = null,
     val pending: Boolean = false,
     val queued: Boolean = false,
+    /** Сообщение пользователя не дошло до API — в чате кнопка «Повторить». */
+    val failed: Boolean = false,
     val imageUris: List<String> = emptyList(),
     val downloads: List<ArtifactLink> = emptyList(),
     val createdAt: Long = System.currentTimeMillis(),
@@ -44,6 +46,10 @@ class ChatStore(context: Context) {
     fun replace(chatId: String, messageId: String, updated: ChatMessage) {
         val next = getMessages(chatId).map { if (it.id == messageId) updated else it }
         saveMessages(chatId, next)
+    }
+
+    fun remove(chatId: String, messageId: String) {
+        saveMessages(chatId, getMessages(chatId).filterNot { it.id == messageId })
     }
 
     fun clearAll() {

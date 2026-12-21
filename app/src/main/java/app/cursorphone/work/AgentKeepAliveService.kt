@@ -8,8 +8,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import android.R as AndroidR
@@ -34,16 +36,21 @@ class AgentKeepAliveService : Service() {
             else -> {
                 ensureChannel()
                 val text = intent?.getStringExtra(EXTRA_STATUS).orEmpty().ifBlank { "Агент работает…" }
-                ServiceCompat.startForeground(
-                    this,
-                    NOTIFICATION_ID,
-                    buildNotification(text),
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                    } else {
-                        0
-                    },
-                )
+                try {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        buildNotification(text),
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                        } else {
+                            0
+                        },
+                    )
+                } catch (e: Exception) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
             }
         }
         return START_STICKY
@@ -93,11 +100,26 @@ class AgentKeepAliveService : Service() {
         private const val ACTION_STOP = "app.cursorphone.work.STOP"
         private const val EXTRA_STATUS = "status"
 
-        private val holders = AtomicInteger(0)
+        private const val LOCK_TAG = "CursorPhone:agent"
+        private const val WAKE_LOCK_TIMEOUT_MS = 15 * 60 * 1000L
 
-        fun acquire(context: Context, status: String = "Агент работает…") {
+        private val holders = AtomicInteger(0)
+        private var wakeLock: PowerManager.WakeLock? = null
+        private var wifiLock: WifiManager.WifiLock? = null
+
+        /**
+         * false — сервис не запустился (Android 12+ запрещает старт foreground-сервиса из фона).
+         * Тогда release вызывать не нужно.
+         */
+        fun acquire(context: Context, status: String = "Агент работает…"): Boolean {
             val app = context.applicationContext
-            if (holders.getAndIncrement() == 0) {
+            // Каждый вызов продлевает таймаут wake lock: долгий ответ агента не теряет сеть на 15-й минуте.
+            acquireLocks(app)
+            if (holders.getAndIncrement() > 0) {
+                update(app, status)
+                return true
+            }
+            return try {
                 val intent = Intent(app, AgentKeepAliveService::class.java)
                     .putExtra(EXTRA_STATUS, status)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -105,17 +127,21 @@ class AgentKeepAliveService : Service() {
                 } else {
                     app.startService(intent)
                 }
-            } else {
-                update(app, status)
+                true
+            } catch (e: Exception) {
+                holders.decrementAndGet()
+                releaseLocks()
+                false
             }
         }
 
         fun update(context: Context, status: String) {
+            if (holders.get() <= 0) return
             val app = context.applicationContext
             val intent = Intent(app, AgentKeepAliveService::class.java)
                 .setAction(ACTION_UPDATE)
                 .putExtra(EXTRA_STATUS, status)
-            app.startService(intent)
+            runCatching { app.startService(intent) }
         }
 
         fun release(context: Context) {
@@ -123,10 +149,47 @@ class AgentKeepAliveService : Service() {
             val left = holders.decrementAndGet()
             if (left <= 0) {
                 holders.set(0)
+                releaseLocks()
                 val intent = Intent(app, AgentKeepAliveService::class.java)
                     .setAction(ACTION_STOP)
-                app.startService(intent)
+                runCatching { app.startService(intent) }
             }
+        }
+
+        /**
+         * Снижают риск, что в сне экрана Wi‑Fi уйдёт в энергосбережение и запрос к API оборвётся.
+         * Гарантии нет: в Doze система всё равно может отключить приложению сеть.
+         */
+        @Synchronized
+        private fun acquireLocks(app: Context) {
+            runCatching {
+                val power = app.getSystemService(PowerManager::class.java)
+                wakeLock = (wakeLock ?: power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, LOCK_TAG))
+                    .apply {
+                        setReferenceCounted(false)
+                        acquire(WAKE_LOCK_TIMEOUT_MS)
+                    }
+            }
+            runCatching {
+                val wifi = app.getSystemService(WifiManager::class.java)
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = (wifiLock ?: wifi.createWifiLock(mode, LOCK_TAG))
+                    .apply {
+                        setReferenceCounted(false)
+                        if (!isHeld) acquire()
+                    }
+            }
+        }
+
+        @Synchronized
+        private fun releaseLocks() {
+            wakeLock?.let { if (it.isHeld) runCatching { it.release() } }
+            wifiLock?.let { if (it.isHeld) runCatching { it.release() } }
         }
     }
 }

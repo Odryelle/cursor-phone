@@ -9,9 +9,15 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 class CursorApiClient(
+    private val awaitNetwork: suspend (timeoutMs: Long) -> Unit = {},
     private val apiKeyProvider: () -> String?,
 ) {
     private val json = Json {
@@ -58,6 +64,7 @@ class CursorApiClient(
     suspend fun createChat(
         text: String,
         images: List<PromptImage> = emptyList(),
+        onNetworkRetry: ((attempt: Int) -> Unit)? = null,
     ): CreateAgentResponse {
         val body = CreateAgentRequest(
             prompt = PromptBody(
@@ -66,21 +73,47 @@ class CursorApiClient(
             ),
             autoCreatePR = false,
         )
-        return post("/v1/agents", json.encodeToString(CreateAgentRequest.serializer(), body))
+        val bodyJson = json.encodeToString(CreateAgentRequest.serializer(), body)
+        return withNetworkRetry(onNetworkRetry) {
+            post("/v1/agents", bodyJson)
+        }
     }
 
     suspend fun sendMessage(
         agentId: String,
         text: String,
         images: List<PromptImage> = emptyList(),
-    ): FollowUpResponse {
-        return try {
+        onNetworkRetry: ((attempt: Int) -> Unit)? = null,
+    ): FollowUpResponse = withNetworkRetry(onNetworkRetry) {
+        try {
             followUp(agentId, text, images, steer = false)
         } catch (e: ApiException) {
             if (e.code == 409) {
                 followUp(agentId, text, images, steer = true)
             } else {
                 throw e
+            }
+        }
+    }
+
+    /**
+     * Повтор только если запрос гарантированно не ушёл на сервер (DNS, соединение).
+     * Таймаут ответа и обрыв посреди запроса не повторяем: агент мог уже получить сообщение.
+     */
+    private suspend fun <T> withNetworkRetry(
+        onNetworkRetry: ((attempt: Int) -> Unit)?,
+        block: suspend () -> T,
+    ): T {
+        var attempt = 0
+        while (true) {
+            try {
+                return block()
+            } catch (e: IOException) {
+                if (!isConnectFailure(e) || attempt >= RETRY_DELAYS_MS.size) throw e
+                onNetworkRetry?.invoke(attempt + 1)
+                delay(RETRY_DELAYS_MS[attempt])
+                awaitNetwork(NETWORK_WAIT_MS)
+                attempt++
             }
         }
     }
@@ -101,7 +134,15 @@ class CursorApiClient(
     ): RunSummary {
         val started = System.currentTimeMillis()
         while (true) {
-            val run = getRun(agentId, runId)
+            // GET безопасно повторять: сообщение уже у агента, ждём сеть до общего таймаута.
+            val run = try {
+                getRun(agentId, runId)
+            } catch (e: IOException) {
+                if (System.currentTimeMillis() - started > timeoutMs) throw e
+                delay(5_000)
+                awaitNetwork(NETWORK_WAIT_MS)
+                continue
+            }
             val status = run.status?.ifBlank { null } ?: "…"
             onStatus?.invoke(status)
             when (run.status) {
@@ -186,6 +227,16 @@ class CursorApiClient(
 
     companion object {
         private const val BASE = "https://api.cursor.com"
+        private val RETRY_DELAYS_MS = longArrayOf(2_000, 5_000, 10_000, 20_000)
+        private const val NETWORK_WAIT_MS = 30_000L
+
+        /** Ошибка до отправки тела запроса: сервер его не получал. */
+        fun isConnectFailure(e: Throwable): Boolean = when (e) {
+            is UnknownHostException, is ConnectException, is NoRouteToHostException -> true
+            // OkHttp отдаёт таймаут соединения как SocketTimeoutException("failed to connect …").
+            is SocketTimeoutException -> e.message.orEmpty().contains("failed to connect", ignoreCase = true)
+            else -> false
+        }
     }
 }
 
