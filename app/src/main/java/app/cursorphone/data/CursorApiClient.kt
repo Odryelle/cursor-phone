@@ -36,8 +36,12 @@ class CursorApiClient(
 
     suspend fun me(): MeResponse = get("/v1/me")
 
-    suspend fun listAgents(limit: Int = 50): AgentsPage =
-        get("/v1/agents?limit=$limit&includeArchived=false")
+    suspend fun listAgents(limit: Int = 50, cursor: String? = null): AgentsPage {
+        val cursorParam = cursor?.let {
+            "&cursor=" + java.net.URLEncoder.encode(it, Charsets.UTF_8.name())
+        }.orEmpty()
+        return get("/v1/agents?limit=$limit&includeArchived=false$cursorParam")
+    }
 
     suspend fun getAgent(id: String): AgentDetail = get("/v1/agents/$id")
 

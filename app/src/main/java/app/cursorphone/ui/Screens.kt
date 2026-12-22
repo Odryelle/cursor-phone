@@ -16,6 +16,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,6 +39,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -53,6 +57,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -65,6 +70,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -81,6 +87,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,6 +101,7 @@ import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
@@ -181,6 +189,8 @@ fun ChatListScreen(
     auth: AuthUiState,
     state: ChatsUiState,
     onRefresh: () -> Unit,
+    onLoadMore: (Int) -> Unit,
+    onLoadAll: () -> Unit,
     onOpen: (String) -> Unit,
     onNew: () -> Unit,
     onAbout: () -> Unit,
@@ -249,8 +259,11 @@ fun ChatListScreen(
             else -> LazyColumn(
                 modifier = Modifier
                     .padding(padding)
+                    .consumeWindowInsets(padding)
+                    .imePadding()
                     .fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
+                // Снизу место под кнопку «+», чтобы она не закрывала подвал списка.
+                contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 88.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (state.error != null) {
@@ -265,10 +278,117 @@ fun ChatListScreen(
                         onClick = { onOpen(item.id) },
                     )
                 }
+                item(key = "chats_footer") {
+                    ChatListFooter(
+                        state = state,
+                        onLoadMore = onLoadMore,
+                        onLoadAll = onLoadAll,
+                    )
+                }
             }
         }
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChatListFooter(
+    state: ChatsUiState,
+    onLoadMore: (Int) -> Unit,
+    onLoadAll: () -> Unit,
+) {
+    var countText by rememberSaveable { mutableStateOf(DEFAULT_LOAD_MORE.toString()) }
+    var confirmAll by rememberSaveable { mutableStateOf(false) }
+    val count = countText.toIntOrNull()?.takeIf { it > 0 }
+    val busy = state.loading || state.loadingMore
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (state.nextCursor == null) {
+            Text(
+                "Все чаты загружены.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            return@Column
+        }
+        Text(
+            if (state.items.size == INITIAL_CHATS) {
+                "Показаны последние 3 чата."
+            } else {
+                "Показано чатов: ${state.items.size}."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        OutlinedTextField(
+            value = countText,
+            onValueChange = { countText = it.filter(Char::isDigit).take(MAX_LOAD_DIGITS) },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Сколько загрузить") },
+            singleLine = true,
+            enabled = !busy,
+            shape = SoftField,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            colors = softFieldColors(),
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = { if (count != null) onLoadMore(count) },
+                enabled = !busy && count != null,
+                shape = SoftField,
+            ) {
+                Text("Загрузить ещё")
+            }
+            OutlinedButton(
+                onClick = { confirmAll = true },
+                enabled = !busy,
+                shape = SoftField,
+            ) {
+                Text("Загрузить все")
+            }
+            if (state.loadingMore) {
+                CircularProgressIndicator(
+                    modifier = Modifier
+                        .align(Alignment.CenterVertically)
+                        .size(20.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+        if (state.loadMoreError != null) {
+            Text(state.loadMoreError, color = MaterialTheme.colorScheme.error)
+        }
+    }
+    if (confirmAll) {
+        AlertDialog(
+            onDismissRequest = { confirmAll = false },
+            text = { Text("Загрузить все чаты? Если чатов много, загрузка может занять время.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmAll = false
+                        onLoadAll()
+                    },
+                ) { Text("Загрузить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmAll = false }) { Text("Отмена") }
+            },
+        )
+    }
+}
+
+private const val INITIAL_CHATS = 3
+private const val DEFAULT_LOAD_MORE = 5
+private const val MAX_LOAD_DIGITS = 3
 
 @Composable
 private fun ChatRow(

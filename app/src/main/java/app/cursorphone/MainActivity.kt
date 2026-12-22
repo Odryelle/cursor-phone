@@ -88,11 +88,13 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     composable("chats") {
-                        LaunchedEffect(Unit) { vm.refreshChats() }
+                        LaunchedEffect(Unit) { vm.refreshChatsTop() }
                         ChatListScreen(
                             auth = auth,
                             state = chats,
                             onRefresh = vm::refreshChats,
+                            onLoadMore = vm::loadMoreChats,
+                            onLoadAll = vm::loadAllChats,
                             onOpen = { id -> nav.navigate("chat/$id") },
                             onNew = {
                                 vm.openNewChat()

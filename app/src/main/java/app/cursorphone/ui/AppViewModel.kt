@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.cursorphone.AppForeground
 import app.cursorphone.data.AgentSummary
+import app.cursorphone.data.AgentsPage
 import app.cursorphone.data.ApiException
 import app.cursorphone.data.ArtifactLink
 import app.cursorphone.data.AttachmentCodec
@@ -26,6 +27,8 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.collections.ArrayDeque
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -50,6 +53,11 @@ data class ChatsUiState(
     val items: List<AgentSummary> = emptyList(),
     val error: String? = null,
     val busyChatIds: Set<String> = emptySet(),
+    /** null — следующей страницы нет. */
+    val nextCursor: String? = null,
+    val loadingMore: Boolean = false,
+    /** Ошибка «Загрузить ещё» / «Загрузить все»; показывается в подвале списка. */
+    val loadMoreError: String? = null,
 )
 
 data class ChatUiState(
@@ -85,6 +93,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val knownArtifacts = ConcurrentHashMap<String, MutableSet<String>>()
     /** Сообщения, повтор которых уже запущен: защита от двойного нажатия «Повторить». */
     private val retryingIds = ConcurrentHashMap.newKeySet<String>()
+    /** Обновление и подгрузка списка чатов по очереди: иначе страницы перемешаются. */
+    private val chatsListLock = Mutex()
+    /** Не null — API отверг и свежий cursor: дальше страницы берём через limit с отсевом по id. */
+    @Volatile
+    private var cursorUnsupportedError: ApiException? = null
+    /** Обновления и подгрузки списка; отменяются при выходе из учётки. */
+    private val chatListJobs = ConcurrentHashMap.newKeySet<Job>()
+    private var refreshJob: Job? = null
+    /** Растёт при выходе: результаты прошлой сессии в список не попадают. */
+    private var chatsSession = 0
 
     private val _auth = MutableStateFlow(AuthUiState(hasKey = !store.getApiKey().isNullOrBlank()))
     val auth: StateFlow<AuthUiState> = _auth.asStateFlow()
@@ -123,28 +141,200 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         busyChats.clear()
         statusByChat.clear()
         retryingIds.clear()
+        chatsSession++
+        chatListJobs.forEach { it.cancel() }
+        refreshJob = null
+        cursorUnsupportedError = null
         _auth.value = AuthUiState(hasKey = false)
         _chats.value = ChatsUiState()
         _chat.value = ChatUiState()
     }
 
+    /** Кнопка «Обновить»: заново все показанные чаты (минимум три). */
     fun refreshChats() {
-        viewModelScope.launch {
-            _chats.update { it.copy(loading = true, error = null) }
+        if (refreshJob?.isActive == true) return
+        refreshJob = launchChats { session -> runRefresh(session, RefreshMode.FULL) }
+    }
+
+    /** Возврат на экран: первая страница поверх показанного списка. */
+    fun refreshChatsTop() {
+        if (refreshJob?.isActive == true) return
+        refreshJob = launchChats { session -> runRefresh(session, RefreshMode.TOP) }
+    }
+
+    /** После создания чата: обновление не пропускается, иначе новый чат не появится. */
+    private fun refreshChatsAfterCreate() {
+        refreshJob = launchChats { session -> runRefresh(session, RefreshMode.AFTER_CREATE) }
+    }
+
+    private fun launchChats(block: suspend (session: Int) -> Unit): Job {
+        val session = chatsSession
+        val job = viewModelScope.launch { block(session) }
+        chatListJobs += job
+        job.invokeOnCompletion { chatListJobs.remove(job) }
+        return job
+    }
+
+    private inline fun updateChats(session: Int, block: (ChatsUiState) -> ChatsUiState) {
+        if (session == chatsSession) _chats.update(block)
+    }
+
+    private suspend fun runRefresh(session: Int, mode: RefreshMode) {
+        chatsListLock.withLock {
+            if (session != chatsSession) return
+            updateChats(session) { it.copy(loading = true, error = null) }
             try {
-                val page = api.listAgents()
-                _chats.update {
+                val state = _chats.value
+                if (mode == RefreshMode.TOP && state.items.isNotEmpty()) {
+                    val limit = minOf(maxOf(CHATS_INITIAL, state.items.size), CHATS_PAGE_MAX)
+                    val page = api.listAgents(limit)
+                    val top = page.items.distinctBy { it.id }
+                    val topIds = top.mapTo(HashSet()) { it.id }
+                    updateChats(session) {
+                        it.copy(
+                            loading = false,
+                            items = top + it.items.filterNot { item -> item.id in topIds },
+                            nextCursor = if (it.items.size <= limit) page.nextCursor else it.nextCursor,
+                            error = null,
+                            loadMoreError = null,
+                            busyChatIds = busyChats.toSet(),
+                        )
+                    }
+                    return
+                }
+                val allShown = state.nextCursor == null && state.items.isNotEmpty()
+                val count = when {
+                    mode == RefreshMode.AFTER_CREATE && allShown -> Int.MAX_VALUE
+                    mode == RefreshMode.AFTER_CREATE -> state.items.size + 1
+                    else -> state.items.size
+                }.coerceAtLeast(CHATS_INITIAL)
+                val page = fetchFirstChats(count)
+                updateChats(session) {
                     it.copy(
                         loading = false,
                         items = page.items,
+                        nextCursor = page.nextCursor,
                         error = null,
+                        loadMoreError = null,
                         busyChatIds = busyChats.toSet(),
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _chats.update { it.copy(loading = false, error = friendlyError(e)) }
+                updateChats(session) { it.copy(loading = false, error = friendlyError(e)) }
             }
         }
+    }
+
+    /** Следующие [count] чатов после уже показанных. */
+    fun loadMoreChats(count: Int) {
+        if (count <= 0) return
+        loadChatsAppend(count)
+    }
+
+    fun loadAllChats() {
+        loadChatsAppend(Int.MAX_VALUE)
+    }
+
+    private fun loadChatsAppend(count: Int) {
+        if (_chats.value.loadingMore || _chats.value.nextCursor == null) return
+        _chats.update { it.copy(loadingMore = true, loadMoreError = null) }
+        launchChats { session ->
+            try {
+                var added = 0
+                while (added < count) {
+                    // Замок на одну страницу: обновление после создания чата не ждёт конца «Загрузить все».
+                    val hasNext = chatsListLock.withLock {
+                        if (session != chatsSession) return@launchChats
+                        val state = _chats.value
+                        val cursor = state.nextCursor ?: return@withLock false
+                        val limit = minOf(count - added, CHATS_PAGE_MAX)
+                        val page = fetchChatsPage(limit, cursor, state.items)
+                        val known = state.items.mapTo(HashSet()) { it.id }
+                        val fresh = page.items.filter { known.add(it.id) }
+                        val next = if (isStuckPage(cursor, page, fresh.size)) null else page.nextCursor
+                        added += fresh.size
+                        updateChats(session) { it.copy(items = it.items + fresh, nextCursor = next) }
+                        next != null
+                    }
+                    if (!hasNext) break
+                    if (added < count) delay(CHATS_PAGE_PAUSE_MS)
+                }
+                updateChats(session) { it.copy(loadingMore = false) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                updateChats(session) { it.copy(loadingMore = false, loadMoreError = friendlyError(e)) }
+            }
+        }
+    }
+
+    /** Курсор не сдвинулся или страница не дала новых чатов: дальше листать нечего. */
+    private fun isStuckPage(cursor: String, page: AgentsPage, freshCount: Int): Boolean =
+        freshCount == 0 || (cursor != OFFSET_CURSOR && page.nextCursor == cursor)
+
+    /** Первые [count] чатов страницами; дубликаты по id отбрасываются. */
+    private suspend fun fetchFirstChats(count: Int): AgentsPage {
+        val items = LinkedHashMap<String, AgentSummary>()
+        var cursor: String? = null
+        do {
+            val limit = minOf(count - items.size, CHATS_PAGE_MAX)
+            val page = fetchChatsPage(limit, cursor, items.values.toList())
+            val before = items.size
+            page.items.forEach { items.putIfAbsent(it.id, it) }
+            val stuck = cursor != null && isStuckPage(cursor, page, items.size - before)
+            cursor = if (stuck) null else page.nextCursor
+        } while (cursor != null && items.size < count)
+        return AgentsPage(items = items.values.toList(), nextCursor = cursor)
+    }
+
+    /**
+     * Страница списка после уже показанных [shown].
+     * На 400 сначала пробуем свежий cursor; если и он отвергнут — limit с отсевом по id.
+     */
+    private suspend fun fetchChatsPage(
+        limit: Int,
+        cursor: String?,
+        shown: List<AgentSummary>,
+    ): AgentsPage {
+        if (cursor == null || shown.isEmpty()) return api.listAgents(limit)
+        if (cursorUnsupportedError == null) {
+            try {
+                return api.listAgents(limit, cursor)
+            } catch (e: ApiException) {
+                if (e.code != 400) throw e
+            }
+            try {
+                val fresh = freshCursorAfter(shown.size) ?: return AgentsPage()
+                return api.listAgents(limit, fresh)
+            } catch (e: ApiException) {
+                if (e.code != 400) throw e
+                cursorUnsupportedError = e
+            }
+        }
+        val badCursor = cursorUnsupportedError ?: ApiException(400, "")
+        if (shown.size >= CHATS_OFFSET_MAX) throw badCursor
+        val total = minOf(shown.size + limit, CHATS_OFFSET_MAX)
+        val page = api.listAgents(total)
+        val shownIds = shown.mapTo(HashSet()) { it.id }
+        val hasMore = page.nextCursor != null || page.items.size >= total
+        return AgentsPage(
+            items = page.items.filterNot { it.id in shownIds },
+            nextCursor = if (hasMore) OFFSET_CURSOR else null,
+        )
+    }
+
+    /** Курсор после первых [count] чатов, заново с первой страницы. */
+    private suspend fun freshCursorAfter(count: Int): String? {
+        var cursor: String? = null
+        var received = 0
+        do {
+            val page = api.listAgents(minOf(count - received, CHATS_PAGE_MAX), cursor)
+            received += page.items.size
+            cursor = page.nextCursor
+        } while (cursor != null && received < count && page.items.isNotEmpty())
+        return cursor
     }
 
     fun openNewChat() {
@@ -491,7 +681,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 clearError = true,
             )
             onCreated?.invoke(chatId)
-            refreshChats()
+            refreshChatsAfterCreate()
             awaitAssistant(
                 chatId = chatId,
                 runId = runId,
@@ -1004,6 +1194,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun mayHaveReachedServer(e: Exception): Boolean =
         e is IOException && !CursorApiClient.isConnectFailure(e)
 
+    private enum class RefreshMode { FULL, TOP, AFTER_CREATE }
+
     private data class QueuedPrompt(
         val messageId: String,
         val text: String,
@@ -1012,6 +1204,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private companion object {
+        const val CHATS_INITIAL = 3
+        const val CHATS_PAGE_MAX = 50
+        const val CHATS_PAGE_PAUSE_MS = 300L
+        /** Потолок limit в режиме без cursor. */
+        const val CHATS_OFFSET_MAX = 200
+        /** Признак «есть ещё» в режиме без cursor; в API не отправляется. */
+        const val OFFSET_CURSOR = "offset"
         const val NO_CONNECTION_TEXT =
             "Нет связи с сервером Cursor. Проверьте интернет и нажмите «Повторить»."
         const val MAYBE_DELIVERED_TEXT =
